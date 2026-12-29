@@ -1,0 +1,219 @@
+import os
+import asyncio
+import tempfile
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.filters import Command
+from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+from database import init_db, save_transactions, set_goal, get_active_goal
+from parsers import parse_tbank_csv, parse_sber_pdf
+from advisor import categorize_new_merchants, ask_jeeves, build_advanced_snapshot
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ALLOWED_USER_ID = int(os.getenv("ALLOWED_USER_ID", "0"))
+
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
+
+main_kb = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="📊 Аудит за 30 дней"), KeyboardButton(text="💡 Решения Дживса")],
+        [KeyboardButton(text="📅 Сводка за 7 дней"), KeyboardButton(text="🎯 Моя цель")]
+    ],
+    resize_keyboard=True
+)
+
+
+def is_owner(message: types.Message) -> bool:
+    return ALLOWED_USER_ID == 0 or message.from_user.id == ALLOWED_USER_ID
+
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    if not is_owner(message):
+        return
+    await message.answer(
+        "Добрый день, сэр. Я **Дживс** — ваш личный финансовый поверенный.\n\n"
+        "**Как со мной работать:**\n"
+        "• Отправьте сюда выписку из **Т-Банка (CSV)** или **Сбера (PDF)** — я аккуратно разберу операции, отсею переводы между вашими счетами и исключу дубликаты.\n"
+        "• Задайте финансовую цель командой:\n`/goal 150000 Накопить на отпуск`\n"
+        "• Спрашивайте меня о чём угодно обычным текстом или используйте кнопки меню.",
+        reply_markup=main_kb,
+        parse_mode="Markdown"
+    )
+
+
+@dp.message(Command("goal"))
+async def cmd_goal(message: types.Message):
+    if not is_owner(message):
+        return
+    parts = message.text.split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.answer(
+            "Сэр, чтобы задать цель, укажите сумму и название через пробел. Например:\n"
+            "`/goal 200000 Финансовая подушка`",
+            parse_mode="Markdown"
+        )
+        return
+    amount = float(parts[1])
+    title = parts[2]
+    set_goal(title=title, target_amount=amount)
+    await message.answer(
+        f"Превосходно, сэр. Цель **«{title}»** на сумму **{amount:,.0f} ₽** записана. "
+        "Я буду учитывать её при каждом разборе ваших финансов.",
+        parse_mode="Markdown"
+    )
+
+
+@dp.message(F.text == "🎯 Моя цель")
+async def show_goal(message: types.Message):
+    if not is_owner(message):
+        return
+    goal = get_active_goal()
+    if not goal:
+        await message.answer(
+            "У вас пока не задана финансовая цель, сэр. Установите её командой:\n`/goal 100000 Название цели`",
+            parse_mode="Markdown"
+        )
+        return
+    snap = build_advanced_snapshot(days=30)
+    monthly_save = snap["net_savings"]
+    forecast = ""
+    if monthly_save > 0:
+        months = round(goal["target_amount"] / monthly_save, 1)
+        forecast = f"\nПри текущем темпе сбережений ({monthly_save:,.0f} ₽/мес) цель будет достигнута примерно за **{months} мес.**"
+    else:
+        forecast = "\nВ текущем периоде расходы превышают доходы — нам потребуется скорректировать бюджет, сэр."
+
+    await message.answer(
+        f"🎯 **Текущая цель:** {goal['title']}\n"
+        f"• Целевая сумма: **{goal['target_amount']:,.0f} ₽**{forecast}",
+        parse_mode="Markdown"
+    )
+
+
+@dp.message(F.document)
+async def handle_document(message: types.Message):
+    if not is_owner(message):
+        return
+
+    file_name = message.document.file_name.lower()
+    if not (file_name.endswith(".csv") or file_name.endswith(".pdf")):
+        await message.answer("Прошу прощения, сэр, но я принимаю только файлы CSV (Т-Банк) и PDF (Сбер).")
+        return
+
+    wait_msg = await message.answer("⏳ Изучаю выписку, сэр...")
+    file_info = await bot.get_file(message.document.file_id)
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file_name)[1]) as tmp:
+        await bot.download_file(file_info.file_path, tmp.name)
+        tmp_path = tmp.name
+
+    try:
+        if file_name.endswith(".csv"):
+            txs = parse_tbank_csv(tmp_path)
+            bank_name = "Т-Банк"
+        else:
+            txs = parse_sber_pdf(tmp_path)
+            bank_name = "Сбер"
+
+        if not txs:
+            await wait_msg.edit_text("Не удалось обнаружить операции в этом документе, сэр. Проверьте формат.")
+            return
+
+        stats = save_transactions(txs)
+        await categorize_new_merchants()
+
+        await wait_msg.edit_text(
+            f"✅ Выписка **{bank_name}** подшита в дело, сэр.\n"
+            f"• Новых записей: **{stats['inserted']}**\n"
+            f"• Пропущено дубликатов: {stats['duplicates']}\n"
+            f"• Исключено внутренних переводов: {stats['transfers']}",
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        await wait_msg.edit_text(f"Произошла досадная заминка при разборе файла: {e}")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+@dp.message(F.text == "📊 Аудит за 30 дней")
+async def report_30(message: types.Message):
+    if not is_owner(message):
+        return
+    snap = build_advanced_snapshot(days=30)
+    if snap["total_expense"] == 0 and snap["total_income"] == 0:
+        await message.answer("За последние 30 дней записей нет, сэр. Загрузите свежую выписку.")
+        return
+
+    lines = []
+    for c in snap["categories"]:
+        trend = ""
+        if c["change_percent"] is not None:
+            sign = "+" if c["change_percent"] > 0 else ""
+            trend = f" ({sign}{c['change_percent']}%)"
+        lines.append(f"• {c['category']}: **{c['sum']:,.0f} ₽**{trend}")
+
+    cats_text = "\n".join(lines)
+    text = (
+        f"📊 **Бухгалтерский отчет за 30 дней:**\n"
+        f"• Поступления: **{snap['total_income']:,.0f} ₽**\n"
+        f"• Траты: **{snap['total_expense']:,.0f} ₽**\n"
+        f"• Чистый остаток: **{snap['net_savings']:,.0f} ₽** (норма сбережений: {snap['savings_rate_percent']}%)\n\n"
+        f"**Структура расходов (в скобках — динамика к прошлым 30 дням):**\n{cats_text}"
+    )
+    await message.answer(text, parse_mode="Markdown")
+
+
+@dp.message(F.text == "📅 Сводка за 7 дней")
+async def report_7(message: types.Message):
+    if not is_owner(message):
+        return
+    wait_msg = await message.answer("⏳ Подвожу итоги недели, сэр...")
+    advice = await ask_jeeves(
+        "Сделай сжатый разбор трат за последние 7 дней и укажи, на чем можно сэкономить на следующей неделе.",
+        days=7
+    )
+    await wait_msg.edit_text(advice)
+
+
+@dp.message(F.text == "💡 Решения Дживса")
+async def get_advice(message: types.Message):
+    if not is_owner(message):
+        return
+    wait_msg = await message.answer("🧐 Изучаю ваши привычки и ищу точки экономии, сэр...")
+    advice = await ask_jeeves(days=30)
+    await wait_msg.edit_text(advice)
+
+
+@dp.message(F.text)
+async def handle_question(message: types.Message):
+    if not is_owner(message):
+        return
+    wait_msg = await message.answer("🤔 Сверяюсь с расчетами, сэр...")
+    advice = await ask_jeeves(user_question=message.text, days=30)
+    await wait_msg.edit_text(advice)
+
+
+async def weekly_digest():
+    if ALLOWED_USER_ID == 0:
+        return
+    advice = await ask_jeeves(
+        "Воскресный вечерний отчет. Подведи итоги недели, напомни о цели и дай один мудрый совет на новую неделю.",
+        days=7
+    )
+    await bot.send_message(ALLOWED_USER_ID, f"🎩 **Воскресный доклад Дживса:**\n\n{advice}", parse_mode="Markdown")
+
+
+async def main():
+    init_db()
+    scheduler = AsyncIOScheduler(timezone="Asia/Irkutsk")
+    scheduler.add_job(weekly_digest, "cron", day_of_week="sun", hour=20, minute=0)
+    scheduler.start()
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
