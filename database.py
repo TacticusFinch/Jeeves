@@ -31,6 +31,9 @@ def init_db():
                 created_at TEXT DEFAULT CURRENT_DATE
             )
         """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tx_type ON transactions(tx_type)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category)")
         conn.commit()
 
 
@@ -65,7 +68,8 @@ def save_transactions(transactions: List[Dict]) -> Dict[str, int]:
 def get_uncategorized_merchants() -> List[str]:
     with sqlite3.connect(DB_PATH) as conn:
         rows = conn.execute(
-            "SELECT DISTINCT merchant FROM transactions WHERE category = 'Не определено' AND tx_type = 'expense'"
+            "SELECT DISTINCT merchant FROM transactions "
+            "WHERE category = 'Не определено' AND tx_type = 'expense'"
         ).fetchall()
     return [r[0] for r in rows if r[0]]
 
@@ -91,7 +95,10 @@ def set_goal(title: str, target_amount: float, deadline: Optional[str] = None):
 
 def get_active_goal() -> Optional[Dict]:
     with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT title, target_amount, deadline FROM goals LIMIT 1").fetchone()
+        # ORDER BY id DESC — чтобы при нескольких строках возвращалась последняя, а не произвольная
+        row = conn.execute(
+            "SELECT title, target_amount, deadline FROM goals ORDER BY id DESC LIMIT 1"
+        ).fetchone()
     if not row:
         return None
     return {"title": row[0], "target_amount": row[1], "deadline": row[2]}

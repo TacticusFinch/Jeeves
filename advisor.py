@@ -2,17 +2,23 @@ import os
 import json
 import sqlite3
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from openai import AsyncOpenAI
 from database import DB_PATH, get_uncategorized_merchants, update_merchant_category, get_active_goal
 
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://inference.waw0.amvera.ru/v1")
-LLM_MODEL = os.getenv("LLM_MODEL", "DeepSeek-V3")
+# --- Конфигурация LLM (Amvera LLM Inference, OpenAI-совместимый API) ---
+# Документация: https://docs.amvera.ru/LLM/doc-inference-ru.html
+# Токен берётся в ЛК Amvera: раздел LLM -> карточка любой модели -> токен доступа.
+LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://inference.waw0.amvera.ru/v1").strip().rstrip("/")
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-V3").strip()
+TIMEZONE = os.getenv("TZ", "Asia/Irkutsk")
 
 client = AsyncOpenAI(
-    api_key=LLM_API_KEY,
+    api_key=LLM_API_KEY or "missing-key",  # пустая строка ломает клиент на этапе создания
     base_url=LLM_BASE_URL,
-    timeout=60.0
+    timeout=60.0,
+    max_retries=1,
 )
 
 CATEGORIES_LIST = [
@@ -20,6 +26,36 @@ CATEGORIES_LIST = [
     "Связь и подписки", "Здоровье и аптеки", "Одежда и маркетплейсы",
     "Развлечения и хобби", "Переводы людям", "ЖКХ и дом", "Прочее"
 ]
+
+# Модели, которые не принимают temperature (reasoning-модели)
+_NO_TEMPERATURE = ("R1", "gpt-5", "o1", "o3")
+
+
+def _supports_temperature(model: str) -> bool:
+    return not any(tag in model for tag in _NO_TEMPERATURE)
+
+
+def _extract_json(raw: str) -> dict:
+    """Достаёт JSON-объект из ответа модели, даже если он обёрнут в ```json ... ```."""
+    if not raw:
+        raise ValueError("Пустой ответ модели")
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:]
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ValueError(f"В ответе модели нет JSON-объекта: {raw[:200]}")
+    return json.loads(text[start:end + 1])
+
+
+def _log_llm_error(prefix: str, exc: Exception) -> None:
+    """Печатает в лог не только код, но и тело ответа — там прямая причина."""
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    body = getattr(response, "text", None)
+    print(f"{prefix}: {type(exc).__name__}: {exc} | status={status} | body={body}")
 
 
 async def categorize_new_merchants():
@@ -33,24 +69,28 @@ async def categorize_new_merchants():
         f"Список: {json.dumps(merchants[:50], ensure_ascii=False)}"
     )
     try:
+        # response_format не используется: не все модели Amvera его поддерживают,
+        # JSON извлекаем из текста сами.
+        kwargs = {"temperature": 0.1} if _supports_temperature(LLM_MODEL) else {}
         resp = await client.chat.completions.create(
             model=LLM_MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            response_format={"type": "json_object"}
+            **kwargs
         )
-        raw = resp.choices[0].message.content.strip()
-        mapping = json.loads(raw)
-        for m, cat in mapping.items():
-            if cat in CATEGORIES_LIST:
-                update_merchant_category(m, cat)
+        mapping = _extract_json(resp.choices[0].message.content)
+        normalized = {c.lower().strip(): c for c in CATEGORIES_LIST}
+        known = set(merchants)
+        for merchant, cat in mapping.items():
+            canon = normalized.get(str(cat).lower().strip())
+            if canon and merchant in known:
+                update_merchant_category(merchant, canon)
     except Exception as e:
-        print(f"Ошибка категоризации: {e}")
+        _log_llm_error("Ошибка категоризации", e)
 
 
 def build_advanced_snapshot(days: int = 30) -> dict:
     """Глубокий математический срез: текущий период, сравнение с прошлым, подписки и цель."""
-    now = datetime.now()
+    now = datetime.now(ZoneInfo(TIMEZONE))
     curr_start = (now - timedelta(days=days)).strftime("%Y-%m-%d")
     prev_start = (now - timedelta(days=days * 2)).strftime("%Y-%m-%d")
 
@@ -127,10 +167,17 @@ def build_advanced_snapshot(days: int = 30) -> dict:
     }
 
 
+class LLMUnavailable(Exception):
+    """LLM недоступен — вызывающий код должен показать пользователю понятное сообщение."""
+
+
 async def ask_jeeves(user_question: str = None, days: int = 30) -> str:
     snapshot = build_advanced_snapshot(days=days)
     if snapshot["total_expense"] == 0 and snapshot["total_income"] == 0:
         return "Сэр, в гроссбухе пока пусто. Будьте добры, отправьте мне CSV-выписку из Т-Банка или PDF-выписку из Сбера."
+
+    if not LLM_API_KEY:
+        raise LLMUnavailable("LLM_API_KEY не задан в переменных окружения")
 
     system_prompt = (
         "Ты — Дживс, персональный финансовый дворецкий и советник с безупречными манерами, "
@@ -140,7 +187,8 @@ async def ask_jeeves(user_question: str = None, days: int = 30) -> str:
         "2. Обращай внимание на повторяющиеся платежи (recurring_payments_detected) — возможно, часть подписок пора отменить.\n"
         "3. Оценивай норму сбережений (savings_rate_percent) и привязывай советы к активной финансовой цели (active_financial_goal), если она задана.\n"
         "4. Предлагай конкретные шаги: сколько можно сэкономить в рублях и куда разумно направить свободный остаток.\n"
-        "Опирайся СТРОГО на переданный JSON. Пиши структурированно, ясно и без лишней воды."
+        "Опирайся СТРОГО на переданный JSON. Пиши структурированно, ясно и без лишней воды. "
+        "Не используй Markdown-разметку (звёздочки, подчёркивания) — только обычный текст и переносы строк."
     )
 
     user_content = f"Актуальная финансовая сводка (в рублях):\n{json.dumps(snapshot, ensure_ascii=False, indent=2)}"
@@ -150,14 +198,21 @@ async def ask_jeeves(user_question: str = None, days: int = 30) -> str:
         user_content += "\n\nПроведи полный аудит бюджета, укажи на скрытые утечки и дай 3–4 точных финансовых решения."
 
     try:
+        kwargs = {"temperature": 0.35} if _supports_temperature(LLM_MODEL) else {}
         resp = await client.chat.completions.create(
             model=LLM_MODEL,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content}
             ],
-            temperature=0.35
+            **kwargs
         )
-        return resp.choices[0].message.content
+        content = resp.choices[0].message.content
+        if not content:
+            raise LLMUnavailable("Модель вернула пустой ответ")
+        return content.strip()
+    except LLMUnavailable:
+        raise
     except Exception as e:
-        return f"Прошу прощения, сэр, возникла временная заминка со связью с аналитическим центром ({e}). Попробуйте повторить запрос через минуту."
+        _log_llm_error("Ошибка LLM", e)
+        raise LLMUnavailable(str(e)) from e
