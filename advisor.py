@@ -75,8 +75,10 @@ async def categorize_new_merchants():
         resp = await client.chat.completions.create(
             model=LLM_MODEL,
             messages=[{"role": "user", "content": prompt}],
+            max_tokens=800,
             **kwargs
         )
+
         mapping = _extract_json(resp.choices[0].message.content)
         normalized = {c.lower().strip(): c for c in CATEGORIES_LIST}
         known = set(merchants)
@@ -191,7 +193,8 @@ async def ask_jeeves(user_question: str = None, days: int = 30) -> str:
         "Не используй Markdown-разметку (звёздочки, подчёркивания) — только обычный текст и переносы строк."
     )
 
-    user_content = f"Актуальная финансовая сводка (в рублях):\n{json.dumps(snapshot, ensure_ascii=False, indent=2)}"
+    user_content = f"Актуальная финансовая сводка (в рублях):\n{json.dumps(snapshot, ensure_ascii=False, separators=(',', ':'))}"
+
     if user_question:
         user_content += f"\n\nКонкретный вопрос сэра: {user_question}"
     else:
@@ -205,8 +208,10 @@ async def ask_jeeves(user_question: str = None, days: int = 30) -> str:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content}
             ],
+            max_tokens=1200,
             **kwargs
         )
+
         content = resp.choices[0].message.content
         if not content:
             raise LLMUnavailable("Модель вернула пустой ответ")
