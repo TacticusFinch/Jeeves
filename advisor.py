@@ -7,7 +7,7 @@ from database import DB_PATH, get_uncategorized_merchants, update_merchant_categ
 
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://inference.waw0.amvera.ru/v1")
-LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat")
+LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-V3")
 
 client = AsyncOpenAI(
     api_key=LLM_API_KEY,
