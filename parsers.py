@@ -2,7 +2,7 @@ import re
 import pandas as pd
 import pdfplumber
 from datetime import datetime
-from typing import List, Dict, Optional
+from typing import List, Dict, Tuple
 
 SELF_TRANSFER_KEYWORDS = [
     "перевод между счетами",
@@ -15,11 +15,23 @@ SELF_TRANSFER_KEYWORDS = [
 
 TBANK_REQUIRED_COLUMNS = {"Дата операции", "Сумма операции"}
 
-MINUS_CHARS = "\u2212\u2013\u2014"  # типографские минусы, которые встречаются в выписках
+MINUS_CHARS = "\u2212\u2013\u2014"
 TBANK_MARKERS = ("т-банк", "тбанк", "тинькофф", "tinkoff", "tbank", "т банк")
 SBER_MARKERS = ("сбербанк", "сбер", "sberbank")
 
+DATE_AT_START = re.compile(r"^(\d{2})[./](\d{2})[./](\d{4})\b")
+TIME_AFTER_DATE = re.compile(r"^\s*\d{1,2}:\d{2}(?::\d{2})?\s*")
+AMOUNT_TOKEN = re.compile(r"[+\-\u2212]?\d{1,3}(?:[ \u00a0\u202f]\d{3})*[.,]\d{2}")
+CURRENCY_TAIL = re.compile(r"\s*(?:₽|rub\.?|руб\.?|rur)\s*$", re.IGNORECASE)
+MULTISPACE = re.compile(r"\s{2,}")
+
+INCOME_HINTS = (
+    "зачисление", "пополнение", "возврат", "перевод от", "зарплата",
+    "поступление", "проценты", "кэшбэк", "cashback", "дивиденды", "аванс",
+)
+
 _TEXT_CACHE: Dict[str, str] = {}
+_DIAG_PRINTED: set = set()
 
 
 def classify_tx_type(amount: float, description: str) -> str:
@@ -36,16 +48,14 @@ def anonymize_text(text: str) -> str:
 
 
 def _to_float(raw: str) -> float:
-    """Приводит сумму из выписки к float: пробелы, неразрывные пробелы, минусы, валюта, запятая."""
+    """Приводит сумму к float: пробелы, неразрывные пробелы, типографские минусы, валюта, запятая."""
     s = str(raw).replace("\xa0", "").replace("\u202f", "").replace(" ", "")
     for ch in MINUS_CHARS:
         s = s.replace(ch, "-")
     s = (
         s.replace("₽", "")
-        .replace("RUB", "")
-        .replace("RUB.", "")
-        .replace("руб.", "")
-        .replace("руб", "")
+        .replace("RUB", "").replace("RUB.", "")
+        .replace("руб.", "").replace("руб", "")
         .replace(",", ".")
         .strip()
     )
@@ -53,13 +63,33 @@ def _to_float(raw: str) -> float:
 
 
 def _pdf_text(file_path: str) -> str:
-    """Извлекает весь текст PDF один раз и кэширует — парсеры вызываются по несколько раз."""
+    """Извлекает текст PDF один раз и кэширует."""
     if file_path in _TEXT_CACHE:
         return _TEXT_CACHE[file_path]
     with pdfplumber.open(file_path) as pdf:
         text = "\n".join((page.extract_text() or "") for page in pdf.pages)
     _TEXT_CACHE[file_path] = text
     return text
+
+
+def _detect_bank(text: str) -> str:
+    """Определяет банк по шапке документа: в описаниях переводов часто мелькает чужой банк."""
+    head = text[:1500].lower()
+    t = sum(head.count(m) for m in TBANK_MARKERS)
+    s = sum(head.count(m) for m in SBER_MARKERS)
+    if t > s:
+        return "Т-Банк"
+    if s > t:
+        return "Сбер"
+
+    full = text.lower()
+    t = sum(full.count(m) for m in TBANK_MARKERS)
+    s = sum(full.count(m) for m in SBER_MARKERS)
+    if t > s:
+        return "Т-Банк"
+    if s > t:
+        return "Сбер"
+    return "Банк"
 
 
 # ---------------------------------------------------------------- Т-Банк: CSV
@@ -114,74 +144,106 @@ def parse_tbank_csv(file_path: str) -> List[Dict]:
     return transactions
 
 
-# ---------------------------------------------------------------- Т-Банк: PDF
+# ---------------------------------------------------------------- Универсальный разбор PDF
 
-TBANK_DATE_LINE = re.compile(r"^(?P<date>\d{2}\.\d{2}\.\d{4})\s+(?P<rest>.+)$")
-TRAILING_AMOUNT = re.compile(
-    r"(?P<amount>[+\-\u2212]?\d[\d\s\u00a0\u202f]*[.,]\d{2})\s*(?:₽|RUB|руб\.?)?\s*$"
-)
-LEADING_AMOUNT = re.compile(
-    r"^(?P<amount>[+\-\u2212]?\d[\d\s\u00a0\u202f]*[.,]\d{2})\s*(?:₽|RUB|руб\.?)?\s+(?P<rest>.+)$"
-)
-DATE_CELL = re.compile(r"^\d{2}\.\d{2}\.\d{4}$")
-AMOUNT_CELL = re.compile(r"^[+\-\u2212]?\d[\d\s\u00a0\u202f]*[.,]\d{2}\s*(?:₽|RUB|руб\.?)?$")
+def _build_tx(bank: str, iso_date: str, rest: str, amounts: List[str]) -> Dict | None:
+    """Собирает операцию из строки: первая сумма — сумма операции, остальные (остаток) отбрасываются."""
+    amount_raw = amounts[0]
+
+    idx = rest.find(amount_raw)
+    desc = rest if idx == -1 else rest[:idx] + " " + rest[idx + len(amount_raw):]
+    desc = AMOUNT_TOKEN.sub(" ", desc)
+    desc = CURRENCY_TAIL.sub("", desc)
+    desc = MULTISPACE.sub(" ", desc).strip(" .,;:-|")
+    if not desc:
+        return None
+
+    try:
+        val = _to_float(amount_raw)
+    except ValueError:
+        return None
+    if val == 0:
+        return None
+
+    signed = amount_raw.strip()
+    has_sign = signed.startswith(("+", "-")) or (signed and signed[0] in MINUS_CHARS)
+    if not has_sign:
+        low = desc.lower()
+        val = abs(val) if any(h in low for h in INCOME_HINTS) else -abs(val)
+
+    clean_desc = anonymize_text(desc)
+    return {
+        "bank": bank,
+        "tx_date": iso_date,
+        "amount": abs(val),
+        "tx_type": classify_tx_type(val, clean_desc),
+        "category": "Не определено",
+        "merchant": clean_desc,
+        "raw_description": clean_desc,
+    }
 
 
-def _tbank_line_parse(text: str) -> List[Dict]:
-    """Разбор по строкам: сумма ищется в конце или в начале строки операции."""
-    transactions = []
-    unmatched = 0
+def _parse_generic(text: str, bank: str) -> Tuple[List[Dict], List[str]]:
+    """Терпимый разбор: дата в начале строки, сумма — первое денежное число, остальное — описание."""
+    transactions: List[Dict] = []
+    unmatched: List[str] = []
+    pending = None  # (iso_date, накопленное описание, исходная строка)
 
-    for line in text.split("\n"):
-        stripped = line.strip()
-        m = TBANK_DATE_LINE.match(stripped)
-        if not m:
+    def flush_pending():
+        nonlocal pending
+        if pending:
+            unmatched.append(pending[2])
+            pending = None
+
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line:
             continue
 
-        try:
-            iso_date = datetime.strptime(m.group("date"), "%d.%m.%Y").strftime("%Y-%m-%d")
-        except ValueError:
+        m = DATE_AT_START.match(line)
+        if m:
+            d, mo, y = m.groups()
+            try:
+                iso_date = datetime(int(y), int(mo), int(d)).strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+
+            rest = TIME_AFTER_DATE.sub("", line[m.end():]).strip()
+            amounts = AMOUNT_TOKEN.findall(rest)
+
+            if not amounts:
+                flush_pending()
+                pending = (iso_date, rest, line)
+                continue
+
+            flush_pending()
+            tx = _build_tx(bank, iso_date, rest, amounts)
+            if tx:
+                transactions.append(tx)
+            else:
+                unmatched.append(line)
             continue
 
-        rest = m.group("rest").strip()
-        rest = re.sub(r"^\d{2}:\d{2}(?::\d{2})?\s*", "", rest)  # отрезаем время после даты
+        # строка без даты: либо продолжение описания, либо сумма на отдельной строке
+        if pending:
+            iso_date, desc, original = pending
+            amounts = AMOUNT_TOKEN.findall(line)
+            if amounts:
+                tx = _build_tx(bank, iso_date, f"{desc} {line}".strip(), amounts)
+                if tx:
+                    transactions.append(tx)
+                else:
+                    unmatched.append(original)
+                pending = None
+            else:
+                pending = (iso_date, f"{desc} {line}".strip(), original)
 
-        amount_raw, desc = None, None
-        tail = TRAILING_AMOUNT.search(rest)
-        head = LEADING_AMOUNT.match(rest)
-        if tail:
-            amount_raw, desc = tail.group("amount"), rest[:tail.start()].strip()
-        elif head:
-            amount_raw, desc = head.group("amount"), head.group("rest").strip()
-
-        if not amount_raw or not desc:
-            unmatched += 1
-            continue
-
-        try:
-            amount = _to_float(amount_raw)
-        except ValueError:
-            unmatched += 1
-            continue
-
-        clean_desc = anonymize_text(desc)
-        transactions.append({
-            "bank": "Т-Банк",
-            "tx_date": iso_date,
-            "amount": abs(amount),
-            "tx_type": classify_tx_type(amount, clean_desc),
-            "category": "Не определено",
-            "merchant": clean_desc,
-            "raw_description": clean_desc,
-        })
-
-    if unmatched:
-        print(f"Т-Банк PDF (строки): не распознано строк с датой: {unmatched}")
-    return transactions
+    flush_pending()
+    return transactions, unmatched
 
 
-def _tbank_table_parse(file_path: str) -> List[Dict]:
-    """Резервный разбор: ищем в таблицах ячейку с датой и ячейку с суммой."""
+def _table_fallback(file_path: str, bank: str) -> List[Dict]:
+    """Резервный путь: ищем в таблицах ячейку с датой и ячейку с суммой."""
     transactions = []
     with pdfplumber.open(file_path) as pdf:
         for page in pdf.pages:
@@ -191,15 +253,16 @@ def _tbank_table_parse(file_path: str) -> List[Dict]:
                     if not cells:
                         continue
 
-                    date_cell = next((c for c in cells if DATE_CELL.match(c)), None)
-                    amount_cell = next((c for c in cells if AMOUNT_CELL.match(c)), None)
+                    date_cell = next((c for c in cells if DATE_AT_START.match(c)), None)
+                    amount_cell = next((c for c in cells if AMOUNT_TOKEN.fullmatch(c)), None)
                     if not date_cell or not amount_cell:
                         continue
 
+                    m = DATE_AT_START.match(date_cell)
                     try:
-                        iso_date = datetime.strptime(date_cell, "%d.%m.%Y").strftime("%Y-%m-%d")
-                        amount = _to_float(amount_cell)
-                    except ValueError:
+                        d, mo, y = m.groups()
+                        iso_date = datetime(int(y), int(mo), int(d)).strftime("%Y-%m-%d")
+                    except (ValueError, AttributeError):
                         continue
 
                     others = [c for c in cells if c and c not in (date_cell, amount_cell)]
@@ -207,101 +270,58 @@ def _tbank_table_parse(file_path: str) -> List[Dict]:
                     if not desc:
                         continue
 
-                    transactions.append({
-                        "bank": "Т-Банк",
-                        "tx_date": iso_date,
-                        "amount": abs(amount),
-                        "tx_type": classify_tx_type(amount, desc),
-                        "category": "Не определено",
-                        "merchant": desc,
-                        "raw_description": desc,
-                    })
+                    tx = _build_tx(bank, iso_date, f"{desc} {amount_cell}", [amount_cell])
+                    if tx:
+                        transactions.append(tx)
     return transactions
 
 
-def parse_tbank_pdf(file_path: str) -> List[Dict]:
-    """PDF-выписка Т-Банка: сначала по строкам, при неудаче — по таблицам."""
-    txs = _tbank_line_parse(_pdf_text(file_path))
+def _print_diagnostics(file_path: str, text: str, unmatched: List[str]) -> None:
+    """Печатает первые строки документа один раз на файл — по ним видно, что не совпало."""
+    if file_path in _DIAG_PRINTED:
+        return
+    _DIAG_PRINTED.add(file_path)
+
+    lines = [l for l in text.split("\n") if l.strip()]
+    print("PDF: ни одна строка не разобрана. Первые строки документа:")
+    for line in lines[:40]:
+        print(f"  | {line}")
+    if unmatched:
+        print("PDF: примеры строк с датой, которые не подошли:")
+        for line in unmatched[:10]:
+            print(f"  ? | {line}")
+
+
+def pdf_diagnostics(file_path: str, max_lines: int = 25) -> str:
+    """Возвращает первые строки PDF — чтобы показать их пользователю в Telegram."""
+    text = _pdf_text(file_path)
+    lines = [l for l in text.split("\n") if l.strip()]
+    return "\n".join(lines[:max_lines])[:3500]
+
+
+def parse_any_pdf(file_path: str) -> List[Dict]:
+    text = _pdf_text(file_path)
+    bank = _detect_bank(text)
+    print(f"PDF: определён как {bank}")
+
+    txs, unmatched = _parse_generic(text, bank)
     if not txs:
-        txs = _tbank_table_parse(file_path)
+        txs = _table_fallback(file_path, bank)
         if txs:
-            print(f"Т-Банк PDF: операции восстановлены из таблиц: {len(txs)}")
+            print(f"PDF: операции восстановлены из таблиц: {len(txs)}")
+
+    if not txs:
+        _print_diagnostics(file_path, text, unmatched)
+    elif unmatched:
+        print(f"{bank} PDF: распознано {len(txs)}, не распознано строк: {len(unmatched)}")
     return txs
 
 
-# ---------------------------------------------------------------- Сбер: PDF
+def parse_tbank_pdf(file_path: str) -> List[Dict]:
+    text = _pdf_text(file_path)
+    return _parse_generic(text, "Т-Банк")[0]
+
 
 def parse_sber_pdf(file_path: str) -> List[Dict]:
-    transactions = []
-    unmatched = 0
-    tx_pattern = re.compile(
-        r"^(\d{2}\.\d{2}\.\d{4})\s+\d{2}:\d{2}\s+(?:\d+\s+|(?:\*{4}\d{4}\s+)?)?(.+?)\s+([+-]?[\d\s]+,\d{2})(?:\s+[\d\s]+,\d{2})?$"
-    )
-    date_prefix = re.compile(r"^\d{2}\.\d{2}\.\d{4}")
-
-    for line in _pdf_text(file_path).split("\n"):
-        stripped = line.strip()
-        match = tx_pattern.match(stripped)
-        if match:
-            date_str, desc, amount_str = match.groups()
-            try:
-                iso_date = datetime.strptime(date_str, "%d.%m.%Y").strftime("%Y-%m-%d")
-                val = abs(_to_float(amount_str))
-            except ValueError:
-                unmatched += 1
-                continue
-
-            is_income = amount_str.strip().startswith("+")
-            signed_val = val if is_income else -val
-            clean_desc = anonymize_text(desc)
-
-            transactions.append({
-                "bank": "Сбер",
-                "tx_date": iso_date,
-                "amount": val,
-                "tx_type": classify_tx_type(signed_val, clean_desc),
-                "category": "Не определено",
-                "merchant": clean_desc,
-                "raw_description": clean_desc,
-            })
-        elif date_prefix.match(stripped):
-            unmatched += 1
-
-    if unmatched:
-        print(f"Сбер PDF: не распознано строк с датой: {unmatched}")
-    return transactions
-
-
-# ---------------------------------------------------------------- Автоопределение
-
-def parse_any_pdf(file_path: str) -> List[Dict]:
-    """Определяет банк по содержимому и пробует оба парсера, оставляя более результативный."""
-    text = _pdf_text(file_path).lower()
-
-    if any(m in text for m in TBANK_MARKERS):
-        order = (parse_tbank_pdf, parse_sber_pdf)
-        print("PDF: определён как Т-Банк")
-    elif any(m in text for m in SBER_MARKERS):
-        order = (parse_sber_pdf, parse_tbank_pdf)
-        print("PDF: определён как Сбер")
-    else:
-        order = (parse_tbank_pdf, parse_sber_pdf)
-        print("PDF: банк не определён, пробую оба парсера")
-
-    best: List[Dict] = []
-    for parser in order:
-        try:
-            txs = parser(file_path)
-        except Exception as e:
-            print(f"{parser.__name__}: {type(e).__name__}: {e}")
-            continue
-        if len(txs) > len(best):
-            best = txs
-        if best:
-            break
-
-    if not best:
-        print("PDF: ни один парсер не распознал операции. Первые строки документа:")
-        for line in _pdf_text(file_path).split("\n")[:40]:
-            print(f"  | {line}")
-    return best
+    text = _pdf_text(file_path)
+    return _parse_generic(text, "Сбер")[0]

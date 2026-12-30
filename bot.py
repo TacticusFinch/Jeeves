@@ -15,7 +15,7 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from database import init_db, save_transactions, set_goal, get_active_goal
-from parsers import parse_tbank_csv, parse_any_pdf
+from parsers import parse_tbank_csv, parse_any_pdf, pdf_diagnostics
 from advisor import (
     categorize_new_merchants, ask_jeeves, build_advanced_snapshot,
     LLMUnavailable, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL,
@@ -132,14 +132,17 @@ async def handle_document(message: types.Message):
             bank_name = "Т-Банк (CSV)"
         else:
             txs = parse_any_pdf(tmp_path)
-            bank_name = txs[0]["bank"] + " (PDF)" if txs else "PDF"
+            bank_name = f"{txs[0]['bank']} (PDF)" if txs else "PDF"
 
         if not txs:
-            await wait_msg.edit_text(
+            diag = pdf_diagnostics(tmp_path) if file_name.endswith(".pdf") else ""
+            text = (
                 "Не удалось обнаружить операции в этом документе, сэр.\n"
-                "В лог приложения выведены первые строки файла — пришлите их, "
-                "и я подгоню разбор под вашу вёрстку."
+                "Вот первые строки файла — перешлите их мне, и я подгоню разбор под вашу вёрстку:"
             )
+            if diag:
+                text += f"\n\n{diag}"
+            await wait_msg.edit_text(text[:4000])
             return
 
         stats = save_transactions(txs)
