@@ -221,3 +221,85 @@ async def ask_jeeves(user_question: str = None, days: int = 30) -> str:
     except Exception as e:
         _log_llm_error("Ошибка LLM", e)
         raise LLMUnavailable(str(e)) from e
+
+def build_range_snapshot(start_date: str, end_date: str) -> dict:
+    """Срез по произвольному диапазону дат — используется для сводки по загруженной выписке."""
+    with sqlite3.connect(DB_PATH) as conn:
+        income = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) FROM transactions "
+            "WHERE tx_type='income' AND tx_date BETWEEN ? AND ?",
+            (start_date, end_date)
+        ).fetchone()[0]
+
+        expense = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) FROM transactions "
+            "WHERE tx_type='expense' AND tx_date BETWEEN ? AND ?",
+            (start_date, end_date)
+        ).fetchone()[0]
+
+        tx_count = conn.execute(
+            "SELECT COUNT(*) FROM transactions WHERE tx_date BETWEEN ? AND ?",
+            (start_date, end_date)
+        ).fetchone()[0]
+
+        by_cat = conn.execute("""
+            SELECT category, ROUND(SUM(amount), 2) as total, COUNT(*) as cnt
+            FROM transactions
+            WHERE tx_type='expense' AND tx_date BETWEEN ? AND ?
+            GROUP BY category ORDER BY total DESC LIMIT 8
+        """, (start_date, end_date)).fetchall()
+
+        top_merchants = conn.execute("""
+            SELECT merchant, ROUND(SUM(amount), 2) as total, COUNT(*) as cnt
+            FROM transactions
+            WHERE tx_type='expense' AND tx_date BETWEEN ? AND ?
+            GROUP BY merchant ORDER BY total DESC LIMIT 5
+        """, (start_date, end_date)).fetchall()
+
+    return {
+        "start": start_date,
+        "end": end_date,
+        "total_income": round(income, 2),
+        "total_expense": round(expense, 2),
+        "net_savings": round(income - expense, 2),
+        "tx_count": tx_count,
+        "categories": [
+            {"category": c, "sum": t, "count": n} for c, t, n in by_cat
+        ],
+        "top_merchants": [
+            {"merchant": m, "sum": t, "count": n} for m, t, n in top_merchants
+        ],
+    }
+
+
+def build_all_time_snapshot() -> dict | None:
+    """Срез по всей базе — не зависит от текущей даты."""
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT MIN(tx_date), MAX(tx_date) FROM transactions").fetchone()
+    if not row or not row[0]:
+        return None
+    return build_range_snapshot(row[0], row[1])
+
+
+def format_summary(snap: dict, title: str) -> str:
+    """Текстовая сводка для Telegram — без Markdown, чтобы не ломаться на спецсимволах."""
+    lines = [
+        title,
+        f"• Период: {snap['start']} — {snap['end']}",
+        f"• Операций: {snap['tx_count']}",
+        f"• Поступления: {snap['total_income']:,.0f} ₽",
+        f"• Траты: {snap['total_expense']:,.0f} ₽",
+        f"• Чистый остаток: {snap['net_savings']:,.0f} ₽",
+    ]
+    if snap["categories"]:
+        lines.append("")
+        lines.append("Крупнейшие категории расходов:")
+        for c in snap["categories"][:5]:
+            lines.append(f"• {c['category']}: {c['sum']:,.0f} ₽ ({c['count']} шт.)")
+    if snap["top_merchants"]:
+        lines.append("")
+        lines.append("Самые дорогие получатели:")
+        for m in snap["top_merchants"][:3]:
+            lines.append(f"• {m['merchant'][:40]}: {m['sum']:,.0f} ₽ ({m['count']} шт.)")
+    return "\n".join(lines)
+

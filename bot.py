@@ -18,6 +18,7 @@ from database import init_db, save_transactions, set_goal, get_active_goal
 from parsers import parse_tbank_csv, parse_any_pdf, pdf_diagnostics
 from advisor import (
     categorize_new_merchants, ask_jeeves, build_advanced_snapshot,
+    build_range_snapshot, build_all_time_snapshot, format_summary,
     LLMUnavailable, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL,
 )
 
@@ -31,7 +32,8 @@ dp = Dispatcher()
 main_kb = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📊 Аудит за 30 дней"), KeyboardButton(text="💡 Решения Дживса")],
-        [KeyboardButton(text="📅 Сводка за 7 дней"), KeyboardButton(text="🎯 Моя цель")]
+        [KeyboardButton(text="📅 Сводка за 7 дней"), KeyboardButton(text="🎯 Моя цель")],
+        [KeyboardButton(text="📆 Всё время")],
     ],
     resize_keyboard=True
 )
@@ -56,10 +58,10 @@ async def cmd_start(message: types.Message):
     await message.answer(
         "Добрый день, сэр. Я Дживс — ваш личный финансовый поверенный.\n\n"
         "Как со мной работать:\n"
-        "• Отправьте сюда выписку из Т-Банка или Сбера — CSV или PDF. "
-        "Я разберу операции, отсею переводы между вашими счетами и исключу дубликаты.\n"
+        "• Отправьте выписку из Т-Банка или Сбера — CSV или PDF. Я разберу операции, "
+        "отсею переводы между вашими счетами и исключу дубликаты, а затем сразу пришлю сводку.\n"
         "• Задайте финансовую цель командой:\n/goal 150000 Накопить на отпуск\n"
-        "• Спрашивайте меня о чём угодно обычным текстом или используйте кнопки меню.",
+        "• Кнопки меню дают разбор за 7 дней, 30 дней и за всё время.",
         reply_markup=main_kb
     )
 
@@ -148,12 +150,23 @@ async def handle_document(message: types.Message):
         stats = save_transactions(txs)
         await categorize_new_merchants()
 
-        await wait_msg.edit_text(
+        # Сводка строится по периоду из самой выписки, а не по «последним 30 дням».
+        dates = sorted(t["tx_date"] for t in txs)
+        snap = build_range_snapshot(dates[0], dates[-1])
+
+        header = (
             f"✅ Выписка {bank_name} подшита в дело, сэр.\n"
             f"• Новых записей: {stats['inserted']}\n"
             f"• Пропущено дубликатов: {stats['duplicates']}\n"
-            f"• Исключено внутренних переводов: {stats['transfers']}"
+            f"• Исключено внутренних переводов: {stats['transfers']}\n\n"
         )
+        if stats["inserted"] == 0 and stats["duplicates"] > 0:
+            header += (
+                "Все операции из этого файла уже были в деле — "
+                "ниже сводка по ним, чтобы данные не остались без внимания.\n\n"
+            )
+
+        await wait_msg.edit_text(header + format_summary(snap, "📄 Сводка по выписке:"))
     except Exception as e:
         print(f"Ошибка разбора файла: {type(e).__name__}: {e}")
         await wait_msg.edit_text(f"Произошла досадная заминка при разборе файла: {e}")
@@ -168,7 +181,11 @@ async def report_30(message: types.Message):
         return
     snap = build_advanced_snapshot(days=30)
     if snap["total_expense"] == 0 and snap["total_income"] == 0:
-        await message.answer("За последние 30 дней записей нет, сэр. Загрузите свежую выписку.")
+        await message.answer(
+            "За последние 30 дней записей нет, сэр.\n"
+            "Возможно, выписка относится к более раннему периоду — "
+            "нажмите «📆 Всё время», чтобы увидеть все данные."
+        )
         return
 
     lines = []
@@ -188,6 +205,17 @@ async def report_30(message: types.Message):
         f"Структура расходов (в скобках — динамика к прошлым 30 дням):\n{cats_text}"
     )
     await message.answer(text)
+
+
+@dp.message(F.text == "📆 Всё время")
+async def report_all_time(message: types.Message):
+    if not is_owner(message):
+        return
+    snap = build_all_time_snapshot()
+    if not snap:
+        await message.answer("В деле пока нет ни одной операции, сэр. Загрузите выписку.")
+        return
+    await message.answer(format_summary(snap, "📆 Сводка за всё время:"))
 
 
 @dp.message(F.text == "📅 Сводка за 7 дней")
