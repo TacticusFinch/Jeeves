@@ -15,7 +15,7 @@ from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from database import init_db, save_transactions, set_goal, get_active_goal
-from parsers import parse_tbank_csv, parse_sber_pdf
+from parsers import parse_tbank_csv, parse_any_pdf
 from advisor import (
     categorize_new_merchants, ask_jeeves, build_advanced_snapshot,
     LLMUnavailable, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL,
@@ -56,8 +56,8 @@ async def cmd_start(message: types.Message):
     await message.answer(
         "Добрый день, сэр. Я Дживс — ваш личный финансовый поверенный.\n\n"
         "Как со мной работать:\n"
-        "• Отправьте сюда выписку из Т-Банка (CSV) или Сбера (PDF) — я разберу операции, "
-        "отсею переводы между вашими счетами и исключу дубликаты.\n"
+        "• Отправьте сюда выписку из Т-Банка или Сбера — CSV или PDF. "
+        "Я разберу операции, отсею переводы между вашими счетами и исключу дубликаты.\n"
         "• Задайте финансовую цель командой:\n/goal 150000 Накопить на отпуск\n"
         "• Спрашивайте меня о чём угодно обычным текстом или используйте кнопки меню.",
         reply_markup=main_kb
@@ -116,7 +116,7 @@ async def handle_document(message: types.Message):
 
     file_name = (message.document.file_name or "").lower()
     if not (file_name.endswith(".csv") or file_name.endswith(".pdf")):
-        await message.answer("Прошу прощения, сэр, но я принимаю только файлы CSV (Т-Банк) и PDF (Сбер).")
+        await message.answer("Прошу прощения, сэр, но я принимаю только файлы CSV и PDF.")
         return
 
     wait_msg = await message.answer("⏳ Изучаю выписку, сэр...")
@@ -129,13 +129,17 @@ async def handle_document(message: types.Message):
     try:
         if file_name.endswith(".csv"):
             txs = parse_tbank_csv(tmp_path)
-            bank_name = "Т-Банк"
+            bank_name = "Т-Банк (CSV)"
         else:
-            txs = parse_sber_pdf(tmp_path)
-            bank_name = "Сбер"
+            txs = parse_any_pdf(tmp_path)
+            bank_name = txs[0]["bank"] + " (PDF)" if txs else "PDF"
 
         if not txs:
-            await wait_msg.edit_text("Не удалось обнаружить операции в этом документе, сэр. Проверьте формат.")
+            await wait_msg.edit_text(
+                "Не удалось обнаружить операции в этом документе, сэр.\n"
+                "В лог приложения выведены первые строки файла — пришлите их, "
+                "и я подгоню разбор под вашу вёрстку."
+            )
             return
 
         stats = save_transactions(txs)
